@@ -1,58 +1,45 @@
-"""Execute Python scripts in a controlled namespace.
+"""Sandboxed execution of per-step scripts.
 
-NOTE: This runs arbitrary Python code. It is safe ONLY because the scripts
-come from your own Nodify nodes. Do not use this with untrusted input.
+Scripts run with a restricted namespace. They receive:
+  - `state` (dict) : the current workflow state
+  - `chat(prompt)` : calls the workflow's configured LLM
+  - `llm_output`   : (exec_after only) the output of the step's prompt
+
+Signatures:
+  exec_before(script, state, llm_cfg)  -> new_state
+  exec_after(script, state, output, llm_cfg) -> new_state
 """
-import traceback
-import json
-import re
-import datetime
 import llm
 
-
-def exec_before(code: str, state: dict, model: str = '', host: str = '') -> dict:
-    """Run a `before` script. Signature: run(state) -> state."""
-    if not code or not code.strip():
-        return state
-    
-    ns = {
-        '__builtins__': __builtins__,
-        'json': json,
-        're': re,
-        'datetime': datetime,
-        'llm': llm,
-        'model': model,
-        'host': host
-    }
-    try:
-        exec(code, ns, ns)  # Double ns permet aux imports de fonctionner
-        if 'run' not in ns:
-            raise ValueError("script_before must define a `run(state)` function")
-        return ns['run'](state)
-    except Exception as e:
-        print(f"[sandbox] before error: {e}\n{traceback.format_exc()}", flush=True)
-        raise
+# Whitelisted builtins available to user scripts.
+_SAFE_BUILTINS = {
+    'len': len, 'str': str, 'int': int, 'float': float, 'bool': bool,
+    'list': list, 'dict': dict, 'tuple': tuple, 'set': set,
+    'min': min, 'max': max, 'sum': sum, 'sorted': sorted,
+    'range': range, 'enumerate': enumerate, 'zip': zip,
+    'any': any, 'all': all, 'abs': abs, 'round': round,
+    'print': print, 'repr': repr,
+}
 
 
-def exec_after(code: str, state: dict, output: str, model: str = '', host: str = '') -> dict:
-    """Run an `after` script. Signature: run(state, output) -> state."""
-    if not code or not code.strip():
-        return state
-        
-    ns = {
-        '__builtins__': __builtins__,
-        'json': json,
-        're': re,
-        'datetime': datetime,
-        'llm': llm,
-        'model': model,
-        'host': host
-    }
-    try:
-        exec(code, ns, ns)
-        if 'run' not in ns:
-            raise ValueError("script_after must define a `run(state, output)` function")
-        return ns['run'](state, output)
-    except Exception as e:
-        print(f"[sandbox] after error: {e}\n{traceback.format_exc()}", flush=True)
-        raise
+def _build_namespace(state: dict, llm_cfg: dict, extra: dict | None = None) -> dict:
+    ns = {'__builtins__': _SAFE_BUILTINS, 'state': state}
+    ns['chat'] = lambda prompt: llm.chat(prompt, llm_cfg)
+    if extra:
+        ns.update(extra)
+    return ns
+
+
+def exec_before(script: str, state: dict, llm_cfg: dict) -> dict:
+    """Run a pre-step script. Must assign `state` (or mutate it)."""
+    ns = _build_namespace(state, llm_cfg)
+    exec(script, ns)
+    return ns.get('state', state)
+
+
+def exec_after(script: str, state: dict, output: str,
+               llm_cfg: dict) -> dict:
+    """Run a post-step script. `output` is exposed as `llm_output`."""
+    ns = _build_namespace(state, llm_cfg, {'llm_output': output})
+    exec(script, ns)
+    return ns.get('state', state)
