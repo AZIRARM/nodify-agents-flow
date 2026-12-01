@@ -79,19 +79,17 @@ def upsert_config(content_code: str, description: str, name: str, config: dict):
 
 
 def set_sync_error(content_code: str, error: str | None):
+    """Record (or clear) the last sync error for an *existing* config.
+
+    No-op when the config has never been synced successfully — we must
+    not materialize a phantom row for an unknown content code (this is
+    what makes DELETE-then-GET return 404 instead of an empty config).
+    """
     with _lock:
         rec = _configs.get(content_code)
         if rec is None:
-            _configs[content_code] = {
-                'content_code': content_code,
-                'description': content_code,
-                'name': content_code,
-                'config': None,
-                'last_synced': None,
-                'last_sync_error': error,
-            }
-        else:
-            rec['last_sync_error'] = error
+            return
+        rec['last_sync_error'] = error
 
 
 def get_config(content_code: str):

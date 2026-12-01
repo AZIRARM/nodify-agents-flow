@@ -2,6 +2,7 @@
 import json
 import os
 import sys
+
 import pytest
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
@@ -54,25 +55,36 @@ def fake_nodify(monkeypatch):
         }
 
     fake.set_content = set_content
-    fake.datas_store = datas_store   # exposed for assertions in tests
+    fake.contents = contents          # exposed for assertions / deletion
+    fake.datas_store = datas_store    # exposed for assertions in tests
     return fake
 
 
 @pytest.fixture
 def fake_llm(monkeypatch):
-    """Deterministic llm.chat replacement."""
-    import runner
+    """Deterministic llm.chat replacement matching the current signature.
+
+    Signature: llm.chat(prompt, llm_cfg=None, timeout=None)
+    """
+    import llm
     calls = []
     responses = {'default': 'ok'}
 
-    def fake_chat(model, prompt, host='', timeout=120):
-        calls.append({'model': model, 'prompt': prompt})
+    def fake_chat(prompt, llm_cfg=None, timeout=None):
+        calls.append({
+            'prompt': prompt,
+            'llm_cfg': llm_cfg,
+            'timeout': timeout,
+        })
         for key, resp in responses.items():
             if key != 'default' and key in prompt:
                 return resp
         return responses['default']
 
-    monkeypatch.setattr(runner.llm, 'chat', fake_chat)
+    monkeypatch.setattr(llm, 'chat', fake_chat)
+    # sandbox holds its own `llm` reference; keep it in sync.
+    import sandbox
+    monkeypatch.setattr(sandbox.llm, 'chat', fake_chat)
     return {'calls': calls, 'responses': responses}
 
 
@@ -83,9 +95,9 @@ def client(tmp_path, monkeypatch, fake_nodify, fake_llm):
     SYNC_RUN=True makes runs synchronous so assertions don't race with
     background threads.
     """
-    import db
-    monkeypatch.setattr(db, 'DB_PATH', str(tmp_path / 'test.db'))
-    db.init()
+    import store
+    monkeypatch.setattr(store, 'REGISTRY_PATH', str(tmp_path / 'test.db'))
+    store.init()
     import runner
     runner.app.config['TESTING'] = True
     runner.app.config['SYNC_RUN'] = True

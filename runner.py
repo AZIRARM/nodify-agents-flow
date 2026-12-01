@@ -10,6 +10,9 @@ import traceback
 import uuid
 from datetime import datetime, timedelta, timezone
 
+from dotenv import load_dotenv
+load_dotenv()
+
 from flask import Flask, jsonify, render_template, request
 from werkzeug.middleware.proxy_fix import ProxyFix
 
@@ -58,6 +61,9 @@ def parse_pipeline_config(payload):
             raise ValueError(f"steps[{i}] must be an object")
         if not step.get('name'):
             raise ValueError(f"steps[{i}].name is required")
+    llm_cfg = config.get('llm')
+    if llm_cfg is not None and not isinstance(llm_cfg, dict):
+        raise ValueError("config.llm must be an object when provided")
     return config
 
 
@@ -120,6 +126,32 @@ def _normalize_run_summary(data):
     }
 
 
+def _job_to_run(job):
+    """Shape an in-memory job like a normalized run summary."""
+    return {
+        'job_id': job['job_id'],
+        'content_code': job['content_code'],
+        'description': job['description'],
+        'status': job['status'],   # running | done | failed
+        'started': job['started'],
+        'finished': job['finished'],
+        'duration': None,
+        'error': job.get('error'),
+        'steps': [
+            {
+                'name': s['name'],
+                'status': s['status'],
+                'duration': s['duration'],
+                'message': s['message'],
+                'prompt': s.get('prompt'),
+                'output': s.get('output'),
+                'error': s.get('error'),
+            }
+            for s in job['steps']
+        ],
+    }
+
+
 def _compute_run_stats(content_code):
     datas = store.get_datas_for_content(content_code)
     success = failure = 0
@@ -150,10 +182,6 @@ def _compute_run_stats(content_code):
 # Sync (REST — Nodify is the single source of truth)
 # ---------------------------------------------------------------------------
 def sync_one(content_code):
-    """Fetch config + datas from Nodify and refresh the in-memory cache.
-
-    On network failure, the cache is kept and `last_sync_error` is set.
-    """
     try:
         content = nodify.get_content_by_code(content_code)
         if not content:
@@ -215,6 +243,8 @@ def run_pipeline(job_id):
 
     config = job['config']
     steps_cfg = config['steps']
+    llm_cfg = job.get('llm_cfg') or {}
+    llm_timeout = job.get('llm_timeout') or llm_cfg.get('timeout')
     state = dict(job['initial_state'] or {})
     steps_state = job['steps']
     start_time = time.time()
@@ -224,26 +254,29 @@ def run_pipeline(job_id):
             step_start = time.time()
             step_state['status'] = 'running'
             step_state['message'] = 'Running step'
+            step_state['prompt'] = None
+            step_state['output'] = None
+            step_state['error'] = None
 
             try:
                 safe_name = sanitize_key_part(step_cfg['name'])
 
                 if step_cfg.get('script_before'):
                     state = exec_before(
-                        step_cfg['script_before'], state,
-                        llm.resolve_model(), llm.OLLAMA_HOST,
+                        step_cfg['script_before'], state, llm_cfg,
                     )
 
                 prompt = render_context(step_cfg.get('context', ''), state)
+                step_state['prompt'] = prompt
                 if prompt.strip():
-                    output = llm.chat(llm.resolve_model(), prompt)
+                    output = llm.chat(prompt, llm_cfg, timeout=llm_timeout)
                 else:
                     output = ""
+                step_state['output'] = output
 
                 if step_cfg.get('script_after'):
                     state = exec_after(
-                        step_cfg['script_after'], state, output,
-                        llm.resolve_model(), llm.OLLAMA_HOST,
+                        step_cfg['script_after'], state, output, llm_cfg,
                     )
                 else:
                     state[f'output_{safe_name}'] = output
@@ -255,6 +288,7 @@ def run_pipeline(job_id):
                 step_state['status'] = 'failed'
                 step_state['duration'] = round(time.time() - step_start, 2)
                 step_state['message'] = f"Failed: {str(e)}"
+                step_state['error'] = str(e)
                 raise
 
         total = round(time.time() - start_time, 2)
@@ -273,6 +307,7 @@ def run_pipeline(job_id):
             job['status'] = 'failed'
             job['finished'] = now_iso()
             job['error'] = error_msg
+            job['result'] = state
         _publish_summary(job, steps_state, total, status='failed', error=error_msg)
 
 
@@ -282,8 +317,15 @@ def _publish_summary(job, steps_state, duration, status, error=None):
         "creationDate": job['started'],
         "durationSeconds": duration,
         "steps": [
-            {"name": s["name"], "status": s["status"],
-             "duration": s["duration"], "message": s["message"]}
+            {
+                "name": s["name"],
+                "status": s["status"],
+                "duration": s["duration"],
+                "message": s["message"],
+                "prompt": s.get("prompt"),
+                "output": s.get("output"),
+                "error": s.get("error"),
+            }
             for s in steps_state
         ],
     }
@@ -304,6 +346,8 @@ def _publish_summary(job, steps_state, duration, status, error=None):
 def start_job(content_code, cfg):
     job_id = str(uuid.uuid4())
     initial_state = dict(cfg['config'].get('initial_state') or {})
+    llm_cfg = llm.resolve_config(cfg['config'].get('llm'))
+    llm_timeout = llm_cfg.get('timeout')
     with _jobs_lock:
         _jobs[job_id] = {
             'job_id': job_id,
@@ -314,10 +358,19 @@ def start_job(content_code, cfg):
             'finished': None,
             'error': None,
             'config': cfg['config'],
+            'llm_cfg': llm_cfg,
+            'llm_timeout': llm_timeout,
             'initial_state': initial_state,
             'steps': [
-                {'name': s['name'], 'status': 'pending',
-                 'duration': 0, 'message': 'Pending'}
+                {
+                    'name': s['name'],
+                    'status': 'pending',
+                    'duration': 0,
+                    'message': 'Pending',
+                    'prompt': None,
+                    'output': None,
+                    'error': None,
+                }
                 for s in cfg['config']['steps']
             ],
             'result': None,
@@ -334,18 +387,16 @@ def start_job(content_code, cfg):
 # ---------------------------------------------------------------------------
 @app.route('/')
 def index():
+    # The global header no longer shows provider/model — those are
+    # per-config. Only the sync interval stays global.
     return render_template(
         'index.html',
-        provider=llm.PROVIDER,
-        model=llm.resolve_model(),
         sync_interval=SYNC_INTERVAL,
     )
 
 
 @app.route('/api/configs', methods=['GET'])
 def api_list_configs():
-    # If the cache is empty (e.g. right after startup) but some codes are
-    # registered, sync them now so the first list isn't blank.
     codes = store.list_config_codes()
     if codes and not store.list_configs():
         for code in codes:
@@ -377,13 +428,13 @@ def api_create_config():
 
 @app.route('/api/configs/<content_code>', methods=['GET'])
 def api_get_config(content_code):
-    # Live refresh — at every access we try to pull from Nodify;
-    # on failure the last cached record is returned.
     sync_one(content_code)
     cfg = store.get_config(content_code)
     if not cfg:
         return jsonify({'error': 'not found'}), 404
     cfg.update(_compute_run_stats(content_code))
+    # Expose the resolved LLM config for display in the config view.
+    cfg['llm'] = llm.resolve_config((cfg.get('config') or {}).get('llm'))
     cfg['datas'] = store.get_datas_for_content(content_code)
     return jsonify(cfg)
 
@@ -402,6 +453,7 @@ def api_sync_config(content_code):
         return jsonify({'error': err}), 400
     cfg = store.get_config(content_code)
     cfg.update(_compute_run_stats(content_code))
+    cfg['llm'] = llm.resolve_config((cfg.get('config') or {}).get('llm'))
     return jsonify(cfg)
 
 
@@ -424,11 +476,29 @@ def api_get_config_datas(content_code):
 def api_config_runs(content_code):
     sync_one(content_code)
     datas = store.get_datas_for_content(content_code)
-    runs = [_normalize_run_summary(d) for d in datas
-            if (d.get('key') or '').startswith('run_summary_')]
+    persisted = [_normalize_run_summary(d) for d in datas
+                 if (d.get('key') or '').startswith('run_summary_')]
+
+    # A persisted summary has job_id == 'run_summary_<uuid[:8]>'.
+    # Live jobs have job_id == '<uuid>' (full). Dedupe on the 8-char
+    # prefix so a live job that already published its summary is not
+    # counted twice.
+    persisted_prefixes = set()
+    for r in persisted:
+        jid = r.get('job_id') or ''
+        prefix = jid[len('run_summary_'):] if jid.startswith('run_summary_') else jid[:8]
+        persisted_prefixes.add(prefix)
+
+    with _jobs_lock:
+        live = [
+            _job_to_run(j) for j in _jobs.values()
+            if j.get('content_code') == content_code
+            and j['job_id'][:8] not in persisted_prefixes
+        ]
+
+    runs = live + persisted
     runs.sort(key=lambda r: r.get('started') or '', reverse=True)
     return jsonify({'runs': runs})
-
 
 @app.route('/api/sync-all', methods=['POST'])
 def api_sync_all():
@@ -444,7 +514,6 @@ def api_get_job(job_id):
         return jsonify(job)
     data = store.find_data_by_key(job_id)
     if not data and not store.list_configs():
-        # Cache is cold (fresh start) — force a sync then retry.
         for code in store.list_config_codes():
             sync_one(code)
         data = store.find_data_by_key(job_id)
@@ -464,8 +533,8 @@ def api_delete_job(job_id):
 def api_health():
     return jsonify({
         'status': 'ok',
-        'provider': llm.PROVIDER,
-        'model': llm.resolve_model(),
+        'default_provider': llm.default_provider(),
+        'default_model': llm.default_model(),
     })
 
 
@@ -473,10 +542,10 @@ def api_health():
 # Startup
 # ---------------------------------------------------------------------------
 if __name__ == '__main__':
-    port = int(os.environ.get('PORT', '5000'))
+    port = int(os.environ.get('RUNNER_PORT', '5000'))
     print(f"[startup] REGISTRY_PATH = {os.path.abspath(store.REGISTRY_PATH)}", flush=True)
     print(f"[startup] NODIFY_API_URL = {NODIFY_API_URL}", flush=True)
-    print(f"[startup] LLM_PROVIDER = {llm.PROVIDER}, model = {llm.resolve_model()}", flush=True)
+    print(f"[startup] default LLM = {llm.default_provider()} / {llm.default_model()}", flush=True)
 
     def _startup_sync():
         print("[sync] startup sync starting", flush=True)

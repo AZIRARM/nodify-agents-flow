@@ -69,7 +69,7 @@ class NodifyClient:
         Raises RuntimeError if the HTTP call fails or returns an
         unexpected structure (so the sync can report it properly).
         """
-        path = f"/datas/contentCode/{content_code}"
+        path = f"/datas/contents/{content_code}"
         res = self._request('GET', path, strict=True)
 
         if res is None:
