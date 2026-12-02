@@ -43,13 +43,35 @@ def test_exec_after_has_access_to_chat(fake_llm):
 
 
 # ---------------------------------------------------------------------------
-# Safety
+# Full-access capabilities (by design — see sandbox.py docstring)
 # ---------------------------------------------------------------------------
-def test_exec_before_blocks_import():
-    with pytest.raises(Exception):
-        exec_before("import os", {}, {})
+def test_exec_before_allows_import():
+    out = exec_before(
+        "import os\nstate['platform'] = os.name",
+        {}, {},
+    )
+    assert out['platform'] in ('posix', 'nt')
 
 
-def test_exec_after_blocks_open():
-    with pytest.raises(Exception):
-        exec_after("open('/etc/passwd')", {}, 'x', {})
+def test_exec_before_allows_filesystem_access(tmp_path):
+    f = tmp_path / 'input.txt'
+    f.write_text('hello')
+    out = exec_before(
+        f"state['content'] = open({str(f)!r}).read()",
+        {}, {},
+    )
+    assert out['content'] == 'hello'
+
+
+def test_exec_after_allows_network_module_import():
+    # We only import the module — we do not hit the network in tests.
+    out = exec_after(
+        "import urllib.request\nstate['has_urllib'] = hasattr(urllib.request, 'urlopen')",
+        {}, 'x', {},
+    )
+    assert out['has_urllib'] is True
+
+
+def test_exec_before_propagates_exceptions():
+    with pytest.raises(RuntimeError, match="boom"):
+        exec_before("raise RuntimeError('boom')", {}, {})
